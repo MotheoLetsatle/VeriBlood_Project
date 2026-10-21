@@ -1,57 +1,60 @@
+import time
 from z3 import *
 
-# 1. Initialize Z3 Solver
-s = Solver()
+# --- Load the trained tree ---
+panels = ["HIV", "HBV", "HCV", "Syphilis"]
+import joblib
+clf = joblib.load("veriblood_tree.joblib")
 
-# 2. Define Test Presence (True = Present in dataset, False = Missing)
-hiv_present = Bool('hiv_present')
-hbv_present = Bool('hbv_present')
-syphilis_present = Bool('syphilis_present')
-hcv_present = Bool('hcv_present') # HCV is our only provided dataset
+# --- Z3 variables: presence and result of each panel ---
+present  = {p: Bool(f"{p}_present")  for p in panels}
+reactive = {p: Bool(f"{p}_reactive") for p in panels}
 
-# 3. Define Actual Test Results (0/Negative vs 1/Positive)
-hcv_reactive = Bool('hcv_reactive')
+# What the tree actually sees: a missing panel reads as 0, same as non-reactive
+seen = {p: And(present[p], reactive[p]) for p in panels}
 
-# 4. Model Safety Output Simulation
-# Represents the ML model's decision: True = Safe, False = Unsafe
-tree_safe = Bool('tree_safe')
+# --- Tree -> Boolean paths (booleans split at <= 0.5, so left = False) ---
+t = clf.tree_
+def paths(node, conds):
+    if t.children_left[node] == -1:
+        yield conds, clf.classes_[t.value[node][0].argmax()]
+        return
+    v = seen[panels[t.feature[node]]]
+    yield from paths(t.children_left[node],  conds + [Not(v)])
+    yield from paths(t.children_right[node], conds + [v])
 
-# 5. Safety Policy: Blood is SAFE ONLY IF all panels are PRESENT and HCV result is NEGATIVE (False)
-# If any other panel is missing (False), or HCV is positive (True), it must be UNSAFE.
-policy_safe = And(
-    hiv_present == True,
-    hbv_present == True,
-    syphilis_present == True,
-    hcv_present == True,
-    hcv_reactive == False
-)
+safe_paths = [And(c) if c else BoolVal(True) for c, cls in paths(0, []) if cls == 0]
+tree_safe = Or(safe_paths) if safe_paths else BoolVal(False)
 
-# 6. Check for the Missing Data Hazard Loophole
-# We force the model to say "Safe" (tree_safe == True), 
-# but enforce that data is missing or incomplete to see if Z3 catches the flaw.
-s.add(tree_safe == True)
-s.add(policy_safe == False)
-s.add(hiv_present == False)     # Explicitly simulating that HIV dataset is missing
-s.add(hbv_present == False)     # Explicitly simulating that HBV dataset is missing
-s.add(syphilis_present == False)# Explicitly simulating that Syphilis dataset is missing
-s.add(hcv_present == True)      # HCV dataset IS provided
-s.add(hcv_reactive == False)    # HCV test result is negative (0)
+# --- Safety policy: all panels present AND all non-reactive ---
+policy_safe = And([And(present[p], Not(reactive[p])) for p in panels])
+
+# --- Final decision with the policy gate ---
+release = And(tree_safe, policy_safe)
+
+def run(name, query):
+    s = Solver()
+    s.add(query)
+    t0 = time.time()
+    r = s.check()
+    ms = (time.time() - t0) * 1000
+    print(f"\n{name}\nResult: {r}  ({ms:.1f} ms)")
+    if r == sat:
+        m = s.model()
+        print("VIOLATION FOUND. Counterexample:")
+        for p in panels:
+            pr = is_true(m.eval(present[p], model_completion=True))
+            rx = is_true(m.eval(reactive[p], model_completion=True))
+            print(f"  {p:<9} {'Present' if pr else 'MISSING':<8} {('Reactive' if rx else 'Non-reactive') if pr else 'N/A'}")
+    else:
+        print("VERIFIED: no violation exists in the defined domain.")
 
 print("--- Z3 Formal Verification Results ---")
-result = s.check()
-
-if result == sat:
-    m = s.model()
-    print("STATUS: VIOLATION FOUND (INCOMPLETE DATA HAZARD)")
-    print("\nVerification Summary Table:")
-    print("-" * 45)
-    print(f"{'Test Panel':<15} | {'Dataset Status':<12} | {'Result':<10}")
-    print("-" * 45)
-    print(f"{'HIV':<15} | {'Missing':<12} | {'N/A':<10}")
-    print(f"{'HBV':<15} | {'Missing':<12} | {'N/A':<10}")
-    print(f"{'Syphilis':<15} | {'Missing':<12} | {'N/A':<10}")
-    print(f"{'Hepatitis C':<15} | {'Provided':<12} | {'Negative':<10}")
-    print("-" * 45)
-    print("Final Verdict: UNSAFE (Due to missing mandatory screening panels)")
-else:
-    print("Model is UNSAT / Verified Safe")
+run("CHECK 1: model only. Can tree say SAFE while the policy says HOLD?",
+    And(tree_safe, Not(policy_safe)))
+run("CHECK 2: with policy gate. Can the system RELEASE while the policy says HOLD?",
+    And(release, Not(policy_safe)))
+run("CHECK 1b: proposal example (HCV negative, other three panels missing)",
+    And(tree_safe, Not(policy_safe),
+        present["HCV"], Not(reactive["HCV"]),
+        Not(present["HIV"]), Not(present["HBV"]), Not(present["Syphilis"])))
